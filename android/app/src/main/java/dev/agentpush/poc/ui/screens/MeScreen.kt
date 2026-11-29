@@ -383,7 +383,7 @@ private fun MacConnectionCard(
                 ),
                 color = HomingPalette.Muted,
             )
-            if (!reason.isNullOrBlank()) {
+            if (!reason.isNullOrBlank() && connection != ConnectionState.CONNECTED) {
                 Text(
                     text = "断开原因：${reason.take(150)}",
                     modifier = Modifier.padding(top = 2.dp),

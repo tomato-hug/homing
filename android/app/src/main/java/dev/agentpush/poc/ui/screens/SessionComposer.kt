@@ -339,33 +339,7 @@ internal fun SessionComposer(
                     )
                 }
             }
-            if (queuedCount > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.Schedule,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = MaterialTheme.colorScheme.tertiary,
-                    )
-                    Text(
-                        text = "已排队 $queuedCount 条回复",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    TextButton(
-                        onClick = onCancelQueued,
-                        enabled = enabled,
-                        modifier = Modifier.height(30.dp),
-                    ) {
-                        Text("管理", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
+            // Sent messages are non-withdrawable; keep signature compatible for callers/tests.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

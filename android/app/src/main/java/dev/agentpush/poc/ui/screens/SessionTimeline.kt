@@ -1114,26 +1114,29 @@ internal fun UserReplyBubble(
                 }
             }
         }
-        Spacer(Modifier.height(4.dp))
-        ReplyStatusLabel(
-            reply = reply,
-            onClick = if (reply.status == ReplyStatus.FAILED) onRetry else null,
-        )
+        val inFlightLocal = reply.isLocal && reply.id < 0 && reply.status != ReplyStatus.FAILED
+        if (!inFlightLocal) {
+            Spacer(Modifier.height(4.dp))
+            ReplyStatusLabel(
+                reply = reply,
+                onClick = if (reply.status == ReplyStatus.FAILED) onRetry else null,
+            )
+        }
     }
 }
 
 @Composable
 private fun ReplyStatusLabel(reply: AgentReply, onClick: (() -> Unit)?) {
-    val color = when (reply.status) {
-        ReplyStatus.FAILED -> MaterialTheme.colorScheme.error
-        ReplyStatus.OUTBOX -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    val isFailed = reply.status == ReplyStatus.FAILED
+    val color = if (isFailed) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val icon = when (reply.status) {
-        ReplyStatus.OUTBOX, ReplyStatus.QUEUED, ReplyStatus.HELD -> Icons.Outlined.Schedule
-        ReplyStatus.INJECTED -> Icons.Outlined.CheckCircle
-        ReplyStatus.CANCELLED -> Icons.Outlined.Close
-        ReplyStatus.FAILED -> Icons.Outlined.ErrorOutline
+    val icon = if (isFailed) {
+        Icons.Outlined.ErrorOutline
+    } else {
+        Icons.Outlined.CheckCircle
     }
     Row(
         modifier = Modifier
@@ -1148,12 +1151,10 @@ private fun ReplyStatusLabel(reply: AgentReply, onClick: (() -> Unit)?) {
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(13.dp), tint = color)
         Text(
-            text = if (reply.status == ReplyStatus.FAILED) {
+            text = if (isFailed) {
                 "发送失败，点此重试${reply.message?.let { " · ${it.take(80)}" }.orEmpty()}"
-            } else if (reply.status == ReplyStatus.OUTBOX) {
-                "待联网发送"
             } else {
-                reply.status.label
+                "已发送"
             },
             style = MaterialTheme.typography.bodySmall,
             color = color,

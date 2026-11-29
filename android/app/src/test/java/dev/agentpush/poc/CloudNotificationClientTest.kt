@@ -386,4 +386,137 @@ class CloudNotificationClientTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun cellularFilterExcludesLoopbackSecondaryComputerAndPrivateLanCandidates() {
+        val demoLocal = PairedComputer(
+            deviceId = "demo-local",
+            name = "本地测试 Mac",
+            server = "ws://127.0.0.1:18800/v1/ws",
+            publicKeyBase64 = crypto.toBase64(hostKeys.publicKey),
+            fingerprint = "demo1",
+            pairedAt = 1L,
+            lastSeen = 1L,
+            lanServers = listOf("ws://192.168.1.5:18787/v1/ws"),
+        )
+        val cloudMac = PairedComputer(
+            deviceId = hostId,
+            name = "我的 Mac",
+            server = "wss://homing.douqu.online/v1/ws",
+            publicKeyBase64 = crypto.toBase64(hostKeys.publicKey),
+            fingerprint = "demo2",
+            pairedAt = 2L,
+            lastSeen = 2L,
+            lanServers = listOf("ws://192.168.207.77:18787/v1/ws"),
+        )
+
+        val filtered = filterComputersForCurrentNetwork(
+            all = listOf(demoLocal, cloudMac),
+            lanAvailable = false,
+        )
+
+        assertEquals(1, filtered.size)
+        assertEquals(hostId, filtered[0].deviceId)
+        assertEquals("wss://homing.douqu.online/v1/ws", filtered[0].server)
+        assertTrue(filtered[0].lanServers.isEmpty())
+    }
+
+    @Test
+    fun requestRpcWaitsForHelloOkInsteadOfSendingPreAuthEnvelope() {
+        val server = MockWebServer()
+        val sockets = java.util.concurrent.ConcurrentLinkedQueue<WebSocket>()
+        val preAuthViolation = java.util.concurrent.atomic.AtomicBoolean(false)
+        val authed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val nonce = crypto.toBase64(ByteArray(32) { 9 })
+
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                sockets.add(webSocket)
+                Thread {
+                    Thread.sleep(120)
+                    webSocket.send(JSONObject().put("t", "challenge").put("nonce", nonce).toString())
+                }.start()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val msg = JSONObject(text)
+                when (msg.optString("t")) {
+                    "hello" -> {
+                        authed.set(true)
+                        webSocket.send("""{"t":"hello.ok"}""")
+                    }
+                    "msg" -> {
+                        if (!authed.get()) {
+                            preAuthViolation.set(true)
+                            webSocket.send("""{"t":"error","code":"not_authenticated","message":"请先完成 hello"}""")
+                            return
+                        }
+                        val env = dev.agentpush.poc.protocol.HomingEnvelope(
+                            v = msg.getInt("v"),
+                            t = msg.getString("t"),
+                            id = msg.getString("id"),
+                            from = msg.getString("from"),
+                            to = msg.getString("to"),
+                            ts = msg.getString("ts"),
+                            nonce = msg.getString("nonce"),
+                            ct = msg.getString("ct"),
+                        )
+                        val req = JSONObject(crypto.openEnvelope(env, clientIdentity.publicKey, hostKeys.secretKey))
+                        val replyEnv = crypto.createEnvelope(
+                            from = hostId,
+                            to = clientIdentity.deviceId,
+                            payloadJson = JSONObject()
+                                .put("type", "rpc_result")
+                                .put("rid", req.getString("rid"))
+                                .put("status", 200)
+                                .put("body", JSONObject().put("ok", true))
+                                .toString(),
+                            sender = hostKeys,
+                            recipientPublicKey = clientKeys.publicKey,
+                        )
+                        webSocket.send(JSONObject()
+                            .put("v", replyEnv.v)
+                            .put("t", replyEnv.t)
+                            .put("id", replyEnv.id)
+                            .put("from", replyEnv.from)
+                            .put("to", replyEnv.to)
+                            .put("ts", replyEnv.ts)
+                            .put("nonce", replyEnv.nonce)
+                            .put("ct", replyEnv.ct)
+                            .toString())
+                    }
+                }
+            }
+        }))
+        server.start()
+        val computer = PairedComputer(
+            deviceId = hostId,
+            name = "Demo Mac",
+            server = server.url("/v1/ws").toString(),
+            publicKeyBase64 = crypto.toBase64(hostKeys.publicKey),
+            fingerprint = crypto.fingerprint(hostKeys.publicKey),
+            pairedAt = 1L,
+            lastSeen = 1L,
+        )
+        val client = CloudNotificationClient(
+            identity = clientIdentity,
+            computersProvider = { listOf(computer) },
+            listener = object : CloudNotificationClient.Listener {
+                override fun onNotification(computer: PairedComputer, payload: NotifyPayload) = true
+            },
+            crypto = crypto,
+        )
+        try {
+            client.start()
+            val result = kotlinx.coroutines.runBlocking {
+                client.requestRPC(computer, "GET", "/api/home", timeoutMillis = 5_000)
+            }
+            assertEquals(200, result.status)
+            assertTrue("msg must never be sent before hello.ok", !preAuthViolation.get())
+        } finally {
+            client.stop()
+            sockets.forEach { it.close(1000, "done") }
+            server.shutdown()
+        }
+    }
 }

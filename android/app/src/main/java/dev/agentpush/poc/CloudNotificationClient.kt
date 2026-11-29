@@ -181,23 +181,42 @@ class CloudNotificationClient(
         val startedAt = System.currentTimeMillis()
         var lastError: Throwable? = null
         val ordered = candidates.sortedByDescending { it.second.isConnected() }
-        val attempts = if (canReplayTransportRequest(normalizedMethod)) ordered else ordered.take(1)
-        for (candidate in attempts) {
+        val replayable = canReplayTransportRequest(normalizedMethod)
+        val attempts = when {
+            !replayable -> ordered.take(1)
+            ordered.size == 1 && timeoutMillis >= 16_000L -> listOf(ordered[0], ordered[0])
+            else -> ordered
+        }
+        for ((index, candidate) in attempts.withIndex()) {
             val remaining = timeoutMillis - (System.currentTimeMillis() - startedAt)
             if (remaining <= 0) break
+            val attemptBudget = if (replayable && attempts.size == 2 && ordered.size == 1 && index == 0) {
+                (timeoutMillis / 2).coerceAtMost(14_000L).coerceAtMost(remaining)
+            } else {
+                remaining
+            }
+            val attemptRid = if (index == 0) requestId else crypto.ulid()
+            val attemptPayload = if (index == 0) {
+                payload
+            } else {
+                JSONObject(payload.toString()).put("rid", attemptRid)
+            }
             try {
                 return requestRPCOnSession(
                     serverUrl = candidate.first,
                     session = candidate.second,
                     computer = computer,
-                    requestId = requestId,
-                    payload = payload,
-                    timeoutMillis = remaining,
+                    requestId = attemptRid,
+                    payload = attemptPayload,
+                    timeoutMillis = attemptBudget,
                 )
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 lastError = error
+                if (error is CloudRpcException && error.message !in RETRYABLE_RPC_MESSAGES) {
+                    break
+                }
             }
         }
         throw lastError ?: CloudRpcException("云端请求超时")
@@ -211,7 +230,15 @@ class CloudNotificationClient(
         payload: JSONObject,
         timeoutMillis: Long,
     ): CloudRpcResult {
-        val result = withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
+        val startedAt = System.currentTimeMillis()
+        if (!session.isConnected()) {
+            val handshakeBudget = minOf(timeoutMillis, HANDSHAKE_WAIT_MILLIS)
+            if (!session.awaitAuthenticated(handshakeBudget)) {
+                throw CloudRpcException("云端连接未就绪")
+            }
+        }
+        val remaining = (timeoutMillis - (System.currentTimeMillis() - startedAt)).coerceAtLeast(1L)
+        val result = withTimeoutOrNull(remaining) {
             suspendCancellableCoroutine<CloudRpcResult> { continuation ->
                 synchronized(rpcLock) {
                     pendingRpc[requestId] = PendingCloudRpc(serverUrl, continuation)
@@ -242,8 +269,15 @@ class CloudNotificationClient(
         val (serverUrl, session) = candidates.firstOrNull { it.second.isConnected() }
             ?: candidates.firstOrNull()
             ?: throw CloudRpcException("這台電腦還沒有可用連接")
+        val startedAt = System.currentTimeMillis()
+        if (!session.isConnected()) {
+            if (!session.awaitAuthenticated(minOf(timeoutMillis, HANDSHAKE_WAIT_MILLIS))) {
+                throw CloudRpcException("雲端連接未就緒")
+            }
+        }
+        val remaining = (timeoutMillis - (System.currentTimeMillis() - startedAt)).coerceAtLeast(1L)
         val fid = crypto.ulid()
-        val result = withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
+        val result = withTimeoutOrNull(remaining) {
             suspendCancellableCoroutine<CloudRpcResult> { continuation ->
                 val pending = PendingCloudUpload(
                     serverUrl = serverUrl,
@@ -315,8 +349,15 @@ class CloudNotificationClient(
         val (serverUrl, session) = candidates.firstOrNull { it.second.isConnected() }
             ?: candidates.firstOrNull()
             ?: throw CloudRpcException("這台電腦還沒有可用連接")
+        val startedAt = System.currentTimeMillis()
+        if (!session.isConnected()) {
+            if (!session.awaitAuthenticated(minOf(timeoutMillis, HANDSHAKE_WAIT_MILLIS))) {
+                throw CloudRpcException("雲端連接未就緒")
+            }
+        }
+        val remaining = (timeoutMillis - (System.currentTimeMillis() - startedAt)).coerceAtLeast(1L)
         val fid = crypto.ulid()
-        val result = withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
+        val result = withTimeoutOrNull(remaining) {
             suspendCancellableCoroutine<ByteArray> { continuation ->
                 val pending = PendingCloudDownload(
                     serverUrl = serverUrl,
@@ -397,7 +438,9 @@ class CloudNotificationClient(
         private var heartbeatTask: ScheduledFuture<*>? = null
         private var backoffMillis = INITIAL_RECONNECT_MILLIS
         private var connectedNow = false
+        private var authBlocked = false
         private var connectedAtMillis = 0L
+        private val authWaiters = mutableListOf<CancellableContinuation<Boolean>>()
 
         fun start() {
             val shouldConnect = synchronized(stateLock) {
@@ -422,6 +465,55 @@ class CloudNotificationClient(
             return synchronized(stateLock) { connectedNow }
         }
 
+        suspend fun awaitAuthenticated(timeoutMillis: Long): Boolean {
+            var immediate: Boolean? = null
+            var nudgeConnect = false
+            synchronized(stateLock) {
+                when {
+                    stopped || authBlocked -> immediate = false
+                    connectedNow && socket != null -> immediate = true
+                    started && socket == null -> {
+                        reconnectTask?.cancel(false)
+                        reconnectTask = null
+                        backoffMillis = INITIAL_RECONNECT_MILLIS
+                        nudgeConnect = true
+                    }
+                }
+            }
+            if (nudgeConnect) {
+                connect()
+            }
+            if (immediate != null) return immediate!!
+            return withTimeoutOrNull(timeoutMillis.coerceAtLeast(1L)) {
+                suspendCancellableCoroutine<Boolean> { continuation ->
+                    var readyNow: Boolean? = null
+                    synchronized(stateLock) {
+                        when {
+                            stopped || authBlocked -> readyNow = false
+                            connectedNow && socket != null -> readyNow = true
+                            else -> authWaiters.add(continuation)
+                        }
+                    }
+                    if (readyNow != null) {
+                        continuation.resume(readyNow!!)
+                    } else {
+                        continuation.invokeOnCancellation {
+                            synchronized(stateLock) { authWaiters.remove(continuation) }
+                        }
+                    }
+                }
+            } ?: false
+        }
+
+        private fun completeAuthWaiters(authenticated: Boolean) {
+            val waiters = synchronized(stateLock) {
+                if (authWaiters.isEmpty()) emptyList() else authWaiters.toList().also { authWaiters.clear() }
+            }
+            waiters.forEach { waiter ->
+                if (waiter.isActive) waiter.resume(authenticated)
+            }
+        }
+
         fun reconnectNow() {
             synchronized(stateLock) {
                 if (!started || stopped) return
@@ -433,6 +525,7 @@ class CloudNotificationClient(
                 cancelHeartbeatLocked()
                 backoffMillis = INITIAL_RECONNECT_MILLIS
                 connectedNow = false
+                authBlocked = false
             }
             failPendingRPC(serverUrl, "云端连接正在重连")
             failPendingFiles(serverUrl, "云端连接正在重连")
@@ -454,6 +547,7 @@ class CloudNotificationClient(
             }
             failPendingRPC(serverUrl, "云端连接已停止")
             failPendingFiles(serverUrl, "云端连接已停止")
+            completeAuthWaiters(false)
             socketToClose?.close(1000, "client stopped")
             listener.onStateChanged(serverUrl, State.STOPPED, null)
         }
@@ -470,7 +564,9 @@ class CloudNotificationClient(
         }
 
         fun sendEncrypted(computer: PairedComputer, payload: JSONObject): Boolean {
-            val active = synchronized(stateLock) { socket } ?: return false
+            val active = synchronized(stateLock) {
+                if (connectedNow) socket else null
+            } ?: return false
             return runCatching {
                 val recipientPublicKey = crypto.fromBase64(computer.publicKeyBase64)
                 val envelope = crypto.createEnvelope(
@@ -495,6 +591,7 @@ class CloudNotificationClient(
                 reconnectTask = null
                 currentGeneration = generation.incrementAndGet()
                 connectedNow = false
+                authBlocked = false
             }
             listener.onStateChanged(
                 serverUrl,
@@ -660,6 +757,7 @@ class CloudNotificationClient(
                 reconnectTask = null
                 cancelHeartbeatLocked()
                 connectedNow = true
+                authBlocked = false
                 connectedAtMillis = System.currentTimeMillis()
                 heartbeatTask = scheduler.scheduleWithFixedDelay(
                     {
@@ -673,6 +771,7 @@ class CloudNotificationClient(
                     TimeUnit.SECONDS,
                 )
             }
+            completeAuthWaiters(true)
             listener.onStateChanged(serverUrl, State.CONNECTED, null)
         }
 
@@ -810,6 +909,7 @@ class CloudNotificationClient(
                 generation.incrementAndGet()
                 socket = null
                 connectedNow = false
+                authBlocked = true
                 connectedAtMillis = 0L
                 cancelHeartbeatLocked()
                 backoffMillis = MAX_RECONNECT_MILLIS
@@ -821,6 +921,7 @@ class CloudNotificationClient(
                 )
             }
             webSocket?.close(1000, code)
+            completeAuthWaiters(false)
             failPendingRPC(serverUrl, detail)
             failPendingFiles(serverUrl, detail)
             listener.onStateChanged(serverUrl, State.AUTH_REQUIRED, detail)
@@ -848,6 +949,7 @@ class CloudNotificationClient(
                     TimeUnit.MILLISECONDS,
                 )
             }
+            completeAuthWaiters(false)
             failPendingRPC(serverUrl, "云端连接已断开")
             failPendingFiles(serverUrl, "云端连接已断开")
             listener.onStateChanged(serverUrl, State.RECONNECTING, detail)
@@ -1044,8 +1146,15 @@ class CloudNotificationClient(
                 else -> rawDetail.ifBlank { code }
             }
         private const val HEARTBEAT_SECONDS = 25L
-        private const val DEFAULT_RPC_TIMEOUT_MILLIS = 20_000L
+        private const val HANDSHAKE_WAIT_MILLIS = 8_000L
+        private const val DEFAULT_RPC_TIMEOUT_MILLIS = 30_000L
         private const val DEFAULT_FILE_TIMEOUT_MILLIS = 90_000L
+        private val RETRYABLE_RPC_MESSAGES = setOf(
+            "云端请求超时",
+            "云端连接已断开",
+            "云端连接正在重连",
+            "云端连接未就绪",
+        )
         private const val FILE_CHUNK_BYTES = 48 * 1024
         private const val MAX_FILE_BYTES = 20 * 1024 * 1024
         private const val MAX_SEEN_ENVELOPES = 2_000

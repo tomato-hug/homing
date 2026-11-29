@@ -105,8 +105,19 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reconnect() {
-        startPushService(reconnect = true)
-        refresh()
+        safeScope.launch {
+            val app = getApplication<Application>()
+            store.invalidateTransportRoute()
+            val cloud = CloudLinkManager.get(app)
+            cloud.refreshComputers()
+            cloud.reconnectNow()
+            PushService.requestReconnect(app)
+            if (cloud.preferredComputer() != null) {
+                cloud.awaitConnected(CloudLink.DEFAULT_CONNECT_TIMEOUT_MILLIS)
+            }
+            runCatching { store.refreshAll() }
+                .onFailure { showMessage("刷新失败：${it.message}") }
+        }
     }
 
     fun activateComputer(deviceId: String) {

@@ -149,3 +149,15 @@ func TestConnectorHeartbeatAllowsApplicationReply(t *testing.T) {
 		t.Fatal("heartbeat blocked the incoming application ping response")
 	}
 }
+
+func TestConnectorHeartbeatToleratesRecentInboundTrafficAndSingleMissedPing(t *testing.T) {
+	connector := &Connector{log: slog.Default()}
+	now := time.Now()
+	connector.lastReadUnixNano.Store(now.UnixNano())
+	if !connector.hasRecentInboundTraffic(now.Add(10 * time.Second)) {
+		t.Fatal("expected recent inbound traffic within connectorHeartbeat window")
+	}
+	if connector.hasRecentInboundTraffic(now.Add(connectorHeartbeat + time.Second)) {
+		t.Fatal("expected stale inbound timestamp beyond connectorHeartbeat window")
+	}
+}

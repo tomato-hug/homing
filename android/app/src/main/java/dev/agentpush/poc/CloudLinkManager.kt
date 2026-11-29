@@ -5,6 +5,7 @@ import android.util.Log
 import dev.agentpush.poc.protocol.DeviceIdentityStore
 import dev.agentpush.poc.protocol.PairedComputer
 import dev.agentpush.poc.protocol.PairedComputerStore
+import dev.agentpush.poc.protocol.ProtocolUrls
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -58,20 +59,10 @@ class CloudLinkManager private constructor(context: Context) : CloudLink {
                 val created = CloudNotificationClient(
                     identity = identity,
                     computersProvider = {
-                        val all = computers.load()
-                        if (isLocalLanNetworkAvailable(appContext)) {
-                            all
-                        } else {
-                            // On cellular data (no Wi-Fi/Ethernet), skip RFC1918 LAN WebSocket
-                            // candidates so OkHttp never spins 10s timeouts against 192.168.x.x.
-                            all.map { peer ->
-                                if (peer.server.isNotBlank() && !isPrivateLanAddressUrl(peer.server)) {
-                                    peer.copy(lanServers = emptyList())
-                                } else {
-                                    peer
-                                }
-                            }
-                        }
+                        filterComputersForCurrentNetwork(
+                            all = computers.load(),
+                            lanAvailable = isLocalLanNetworkAvailable(appContext),
+                        )
                     },
                     listener = object : CloudNotificationClient.Listener {
                         override fun onNotification(
@@ -112,11 +103,17 @@ class CloudLinkManager private constructor(context: Context) : CloudLink {
                                     serverDetails[server] = detail
                                 }
                             }
-                            val anyConnected = serverStates.values.any {
+                            val preferredUrls = preferredServerUrls()
+                            val relevantStates = if (preferredUrls.isNotEmpty()) {
+                                serverStates.filterKeys { it in preferredUrls }.ifEmpty { serverStates }
+                            } else {
+                                serverStates
+                            }
+                            val anyConnected = relevantStates.values.any {
                                 it == CloudNotificationClient.State.CONNECTED
                             }
                             _connected.value = anyConnected
-                            _statusDetail.value = resolveStatusDetail(anyConnected)
+                            _statusDetail.value = resolveStatusDetail(anyConnected, relevantStates.keys)
                             Log.i(
                                 TAG,
                                 "Cloud transport $server: $state" +
@@ -235,15 +232,28 @@ class CloudLinkManager private constructor(context: Context) : CloudLink {
         _statusDetail.value = null
     }
 
-    private fun resolveStatusDetail(anyConnected: Boolean): String? {
-        serverStates.entries.firstOrNull { it.value == CloudNotificationClient.State.AUTH_REQUIRED }
+    private fun preferredServerUrls(): Set<String> {
+        val active = preferredComputer() ?: return emptySet()
+        return active.serverCandidates().mapNotNull { raw ->
+            runCatching { ProtocolUrls.normalizeWebSocketUrl(raw) }.getOrNull()
+        }.toSet()
+    }
+
+    private fun resolveStatusDetail(anyConnected: Boolean, allowedServers: Set<String> = serverStates.keys): String? {
+        serverStates.entries.firstOrNull {
+            it.key in allowedServers && it.value == CloudNotificationClient.State.AUTH_REQUIRED
+        }
             ?.let { entry -> serverDetails[entry.key]?.takeIf { it.isNotBlank() } }
             ?.let { return it }
         if (anyConnected) {
-            return serverStates.entries.firstOrNull { it.value == CloudNotificationClient.State.CONNECTED }
+            return serverStates.entries.firstOrNull {
+                it.key in allowedServers && it.value == CloudNotificationClient.State.CONNECTED
+            }
                 ?.let { entry -> serverDetails[entry.key]?.takeIf { it.isNotBlank() } }
         }
-        return serverDetails.values.firstOrNull { it.isNotBlank() }
+        return serverDetails.entries.firstOrNull {
+            it.key in allowedServers && it.value.isNotBlank()
+        }?.value
     }
 
     companion object {
@@ -256,6 +266,27 @@ class CloudLinkManager private constructor(context: Context) : CloudLink {
             return instance ?: synchronized(this) {
                 instance ?: CloudLinkManager(context).also { instance = it }
             }
+        }
+    }
+}
+
+internal fun filterComputersForCurrentNetwork(
+    all: List<PairedComputer>,
+    lanAvailable: Boolean,
+): List<PairedComputer> {
+    if (lanAvailable) return all
+    // On cellular data (no Wi-Fi/Ethernet), exclude all RFC1918/loopback WebSocket
+    // candidates and private-only computers so OkHttp never dials 127.0.0.1 or 192.168.x.x.
+    return all.mapNotNull { peer ->
+        val publicLan = peer.lanServers.filterNot(::isPrivateLanAddressUrl)
+        val primaryPublic = peer.server.isNotBlank() && !isPrivateLanAddressUrl(peer.server)
+        when {
+            primaryPublic -> peer.copy(lanServers = publicLan)
+            publicLan.isNotEmpty() -> peer.copy(
+                server = publicLan.first(),
+                lanServers = publicLan.drop(1),
+            )
+            else -> null
         }
     }
 }

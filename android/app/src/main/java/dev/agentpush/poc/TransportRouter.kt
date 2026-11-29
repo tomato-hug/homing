@@ -26,7 +26,15 @@ class TransportRouter(
 ) {
     private val routeMutex = Mutex()
     private val failureLock = Any()
-    private val _kind = MutableStateFlow(TransportKind.LAN)
+    private val _kind = MutableStateFlow(
+        if (!runCatching { canUseLan() }.getOrDefault(true) &&
+            runCatching { cloudAvailable() }.getOrDefault(false)
+        ) {
+            TransportKind.CLOUD
+        } else {
+            TransportKind.LAN
+        },
+    )
     private var consecutiveLanFailures = 0
     private var routeInitialized = false
     private var lastProbeAt = 0L

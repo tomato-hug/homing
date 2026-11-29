@@ -112,9 +112,11 @@ type clientConn struct {
 	srv  *Server
 	addr string
 
-	writeMu sync.Mutex
-	closed  atomic.Bool
-	authed  atomic.Bool
+	writeMu          sync.Mutex
+	closed           atomic.Bool
+	authed           atomic.Bool
+	lastSeenUnixNano atomic.Int64
+	missedPings      atomic.Int32
 
 	// Set once during hello, before the connection joins the registry and is
 	// visible to other goroutines.
@@ -423,12 +425,15 @@ func (s *Server) readLoop(conn *clientConn) {
 		}
 	})
 	defer challengeTimer.Stop()
+	conn.lastSeenUnixNano.Store(s.now().UnixNano())
 
 	for {
 		_, raw, err := conn.ws.Read(s.ctx)
 		if err != nil {
 			return
 		}
+		conn.lastSeenUnixNano.Store(s.now().UnixNano())
+		conn.missedPings.Store(0)
 		var message map[string]any
 		if err := json.Unmarshal(raw, &message); err != nil {
 			conn.sendError(s.ctx, "invalid_json", "消息不是有效 JSON")
@@ -1014,14 +1019,29 @@ func (s *Server) heartbeatLoop() {
 				conns = append(conns, conn)
 			}
 			s.mu.Unlock()
+			var pingWG sync.WaitGroup
 			for _, conn := range conns {
-				ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-				err := conn.ws.Ping(ctx)
-				cancel()
-				if err != nil {
-					conn.close(websocket.StatusPolicyViolation, "heartbeat timeout")
-				}
+				pingWG.Add(1)
+				go func(conn *clientConn) {
+					defer pingWG.Done()
+					ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+					err := conn.ws.Ping(ctx)
+					cancel()
+					if err == nil {
+						conn.missedPings.Store(0)
+						return
+					}
+					lastSeen := conn.lastSeenUnixNano.Load()
+					if lastSeen > 0 && s.now().Sub(time.Unix(0, lastSeen)) < heartbeatEvery {
+						conn.missedPings.Store(0)
+						return
+					}
+					if conn.missedPings.Add(1) >= 2 {
+						conn.close(websocket.StatusPolicyViolation, "heartbeat timeout")
+					}
+				}(conn)
 			}
+			pingWG.Wait()
 		}
 	}
 }

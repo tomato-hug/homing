@@ -1,9 +1,12 @@
 package dev.agentpush.poc
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import dev.agentpush.poc.ui.screens.SessionQueuedRepliesSheet
+import dev.agentpush.poc.ui.screens.UserReplyBubble
 import dev.agentpush.poc.ui.theme.AgentInboxTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -22,40 +25,66 @@ class SessionQueuedRepliesSheetTest {
     val compose = createComposeRule()
 
     @Test
-    fun queuedReplyCanBeEditedOrWithdrawnIndividually() {
-        val reply = AgentReply(
+    fun userReplyBubbleShowsStrictlySucceededOrFailedStatesWithoutWithdraw() {
+        val queued = AgentReply(
             id = 42,
             eventId = 7,
             sessionId = "session-demo",
-            text = "修复登录按钮并补测试",
+            text = "第一条已接受消息",
             ts = Instant.now().toString(),
             status = ReplyStatus.QUEUED,
-            model = "gpt-test",
-            files = listOf("/tmp/demo.png"),
         )
-        var edited: AgentReply? = null
-        var cancelled: AgentReply? = null
+        val held = AgentReply(
+            id = 43,
+            eventId = 7,
+            sessionId = "session-demo",
+            text = "第二条钩子消息",
+            ts = Instant.now().toString(),
+            status = ReplyStatus.HELD,
+        )
+        val inFlight = AgentReply(
+            id = -1,
+            eventId = 7,
+            sessionId = "session-demo",
+            text = "正在提交的消息",
+            ts = Instant.now().toString(),
+            status = ReplyStatus.QUEUED,
+            isLocal = true,
+        )
+        val failed = AgentReply(
+            id = -2,
+            eventId = 7,
+            sessionId = "session-demo",
+            text = "失败的消息",
+            ts = Instant.now().toString(),
+            status = ReplyStatus.FAILED,
+            message = "云端请求超时",
+            isLocal = true,
+        )
+        var retriedCount = 0
 
         compose.setContent {
             AgentInboxTheme {
-                SessionQueuedRepliesSheet(
-                    open = true,
-                    replies = listOf(reply),
-                    onDismiss = {},
-                    onEdit = { edited = it },
-                    onCancel = { cancelled = it },
-                    onCancelAll = {},
-                )
+                Column {
+                    UserReplyBubble(reply = queued, onRetry = {}, onLongClick = {})
+                    UserReplyBubble(reply = held, onRetry = {}, onLongClick = {})
+                    UserReplyBubble(reply = inFlight, onRetry = {}, onLongClick = {})
+                    UserReplyBubble(
+                        reply = failed,
+                        onRetry = { retriedCount += 1 },
+                        onLongClick = {},
+                    )
+                }
             }
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("排队中的回复").assertExists()
-        compose.onNodeWithText("修复登录按钮并补测试").assertExists()
-        compose.onNodeWithText("编辑").performClick()
-        compose.runOnIdle { assertEquals(reply, edited) }
+        compose.onAllNodesWithText("已发送").assertCountEquals(2)
+        compose.onAllNodesWithText("排队中").assertCountEquals(0)
+        compose.onAllNodesWithText("已交给钩子").assertCountEquals(0)
+        compose.onAllNodesWithText("撤回").assertCountEquals(0)
 
-        compose.onNodeWithText("撤回").performClick()
-        compose.runOnIdle { assertEquals(reply, cancelled) }
+        compose.onNodeWithText("发送失败，点此重试 · 云端请求超时").performClick()
+        compose.runOnIdle { assertEquals(1, retriedCount) }
     }
 }

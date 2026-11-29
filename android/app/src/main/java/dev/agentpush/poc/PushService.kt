@@ -189,9 +189,14 @@ class PushService : Service() {
             reconnectRequested = false
             forcedDisconnectReason = null
             try {
-                if (store.state.value.transportKind == TransportKind.CLOUD) {
+                val cloud = CloudLinkManager.get(this)
+                val forceCloudOnCellular = !isLocalLanNetworkAvailable(this) &&
+                    cloud.preferredComputer() != null
+                if (store.state.value.transportKind == TransportKind.CLOUD || forceCloudOnCellular) {
+                    if (forceCloudOnCellular && store.state.value.transportKind != TransportKind.CLOUD) {
+                        store.invalidateTransportRoute()
+                    }
                     releaseWifiLock()
-                    val cloud = CloudLinkManager.get(this)
                     cloud.ensureStarted()
                     if (cloud.connected.value) {
                         releaseWakeLock()
@@ -416,14 +421,14 @@ class PushService : Service() {
         if (eventName == "reply_status") {
             store.applyLiveEvent(eventName, json)
             val sessionId = json.optString("session_id")
-            if (sessionId in notifiedSessions) {
+            val status = ReplyStatus.fromWire(json.optString("status"))
+            if (status == ReplyStatus.FAILED && sessionId in notifiedSessions) {
                 store.session(sessionId)?.let { session ->
                     if (session.muted || session.archived) return
-                    val status = ReplyStatus.fromWire(json.optString("status"))
                     NotificationHelper.notifySession(
                         this,
                         session,
-                        "回复状态：${status.label}",
+                        "回复发送失败",
                     )
                 }
             }

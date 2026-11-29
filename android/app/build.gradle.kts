@@ -31,8 +31,8 @@ android {
         applicationId = "dev.homing.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 36
-        versionName = "0.11.6-beta.17"
+        versionCode = 37
+        versionName = "0.11.6-beta.18"
 
         val enableDirectDonation =
             providers.environmentVariable("HOMING_ENABLE_DIRECT_DONATION")

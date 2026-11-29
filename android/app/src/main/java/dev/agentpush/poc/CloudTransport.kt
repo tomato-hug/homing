@@ -40,8 +40,8 @@ interface CloudLink {
     fun events(): Flow<TransportEvent>
 
     companion object {
-        const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 6_000L
-        const val DEFAULT_RPC_TIMEOUT_MILLIS = 20_000L
+        const val DEFAULT_CONNECT_TIMEOUT_MILLIS = 8_000L
+        const val DEFAULT_RPC_TIMEOUT_MILLIS = 30_000L
     }
 }
 

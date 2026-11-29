@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -22,6 +23,9 @@ import (
 
 const (
 	connectorHeartbeat        = 25 * time.Second
+	connectorPingTimeout      = 20 * time.Second
+	connectorMaxMissedPings   = 2
+	connectorReconnectCap     = 15 * time.Second
 	connectorMaxBackoff       = 60 * time.Second
 	connectorRPCReadWorkers   = 4
 	connectorRPCReadQueue     = 64
@@ -83,6 +87,7 @@ type Connector struct {
 	seenRIDs          map[string]time.Time
 	pendingNotify     []queuedEnvelope
 	files             fileAssembler
+	lastReadUnixNano  atomic.Int64
 }
 
 func NewConnector(cfg ConnectorConfig) (*Connector, error) {
@@ -323,9 +328,11 @@ func (c *Connector) Run(parent context.Context) {
 			c.lastError = err.Error()
 			c.mu.Unlock()
 		}
+		maxBackoff := connectorReconnectCap
 		if c.AuthRequired() {
 			backoff = connectorMaxBackoff
-		} else if connected && time.Since(sessionStart) >= 15*time.Second {
+			maxBackoff = connectorMaxBackoff
+		} else if connected && time.Since(sessionStart) >= 5*time.Second {
 			backoff = time.Second
 		}
 		c.log.Warn("cloud relay disconnected",
@@ -338,8 +345,8 @@ func (c *Connector) Run(parent context.Context) {
 		case <-timer.C:
 		}
 		backoff *= 2
-		if backoff > connectorMaxBackoff {
-			backoff = connectorMaxBackoff
+		if backoff > maxBackoff {
+			backoff = maxBackoff
 		}
 	}
 }
@@ -475,6 +482,7 @@ func (c *Connector) runSession(parent context.Context) (bool, error) {
 		c.relayNotice = ""
 	}
 	c.mu.Unlock()
+	c.lastReadUnixNano.Store(time.Now().UnixNano())
 	defer func() {
 		c.files.clear()
 		c.mu.Lock()
@@ -576,6 +584,7 @@ func (c *Connector) readLoop(ctx context.Context, ws *websocket.Conn) error {
 		if err != nil {
 			return err
 		}
+		c.lastReadUnixNano.Store(time.Now().UnixNano())
 		var message map[string]any
 		if err := json.Unmarshal(raw, &message); err != nil {
 			c.log.Warn("relay sent invalid json", "err", err)
@@ -758,13 +767,26 @@ func (c *Connector) executeEnvelopeWork(ctx context.Context, ws *websocket.Conn,
 		_ = c.ackEnvelope(ctx, ws, work.envelope.ID)
 	}()
 	if payloads, handled := c.files.dispatch(ctx, c.handler, work.peer.DeviceID, work.plaintext); handled {
-		for _, payload := range payloads {
+		for idx, payload := range payloads {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			response, err := sealPayload(c.identity, work.peer, payload)
 			if err != nil {
 				return err
 			}
 			if err := c.writeJSON(ctx, ws, envelopeMap(response)); err != nil {
 				return err
+			}
+			// Yield briefly between multi-chunk file frames so concurrent read RPC
+			// responses and WebSocket Pong frames are not starved behind megabytes
+			// of queued file chunks on high-RTT relay links.
+			if len(payloads) > 2 && idx+1 < len(payloads) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(3 * time.Millisecond):
+				}
 			}
 		}
 		return nil
@@ -1075,25 +1097,44 @@ func (c *Connector) send(ctx context.Context, value any) error {
 	return c.writeJSON(ctx, ws, value)
 }
 
+func (c *Connector) hasRecentInboundTraffic(now time.Time) bool {
+	last := c.lastReadUnixNano.Load()
+	if last <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, last)) < connectorHeartbeat
+}
+
 func (c *Connector) heartbeat(ctx context.Context, ws *websocket.Conn) {
 	ticker := time.NewTicker(connectorHeartbeat)
 	defer ticker.Stop()
+	missedPings := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			pingStart := time.Now()
-			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			pingCtx, cancel := context.WithTimeout(ctx, connectorPingTimeout)
 			// Ping waits for readLoop to consume its pong. Holding writeMu here
 			// can block that reader when it replies to an earlier message.
 			// websocket.Conn serializes control frames with application writes.
 			err := ws.Ping(pingCtx)
 			cancel()
 			if err != nil {
+				if c.hasRecentInboundTraffic(time.Now()) {
+					missedPings = 0
+					continue
+				}
+				missedPings++
+				if missedPings < connectorMaxMissedPings {
+					_ = c.writeJSON(ctx, ws, map[string]any{"t": "ping"})
+					continue
+				}
 				_ = ws.Close(websocket.StatusPolicyViolation, "heartbeat timeout")
 				return
 			}
+			missedPings = 0
 			rtt := time.Since(pingStart).Milliseconds()
 			if rtt < 1 {
 				rtt = 1

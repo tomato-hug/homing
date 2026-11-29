@@ -1796,6 +1796,11 @@ class AgentStore private constructor(context: Context) {
     }
 
     fun onConnectionLost(reason: String) {
+        val cloudActive = transportRouter.kind.value == TransportKind.CLOUD ||
+            (!isLocalLanNetworkAvailable(applicationContext) && cloudLink.preferredComputer() != null)
+        if (cloudActive && cloudLink.connected.value) {
+            return
+        }
         val now = System.currentTimeMillis()
         val diagnostics = _state.value.connectionDiagnostics.copy(
             lastDisconnectedAt = now,
@@ -1986,13 +1991,18 @@ class AgentStore private constructor(context: Context) {
                 effort,
                 permissionMode,
             )
+            val resolvedStatus = if (receipt.status == ReplyStatus.FAILED) {
+                ReplyStatus.FAILED
+            } else {
+                ReplyStatus.INJECTED
+            }
             val serverReply = AgentReply(
                 id = receipt.replyId.takeIf { it > 0 } ?: localId,
                 eventId = eventId ?: 0L,
                 sessionId = sessionId,
                 text = text,
                 ts = optimistic.ts,
-                status = receipt.status,
+                status = resolvedStatus,
                 message = receipt.message,
                 isLocal = receipt.replyId <= 0,
                 files = files,
@@ -2018,42 +2028,14 @@ class AgentStore private constructor(context: Context) {
             }
             reconciled
         } catch (error: Exception) {
-            if (shouldQueueReply(error)) {
-                localCacheReady.await()
-                val queued = optimistic.copy(
-                    status = ReplyStatus.OUTBOX,
-                    message = "待联网发送",
-                )
-                runCatching {
-                    localCache.queueReply(
-                        OutboxReply(
-                            localReplyId = localId,
-                            sessionId = sessionId,
-                            eventId = eventId,
-                            source = source,
-                            text = text,
-                            files = files,
-                            model = model.orEmpty(),
-                            effort = effort.orEmpty(),
-                            permissionMode = permissionMode.orEmpty(),
-                            lastError = friendlyError(error),
-                        ),
-                    )
-                }
-                _state.update { current ->
-                    current.copy(replies = current.replies + (localId to queued))
-                }
-                queued
-            } else {
-                val failed = optimistic.copy(
-                    status = ReplyStatus.FAILED,
-                    message = friendlyError(error),
-                )
-                _state.update { current ->
-                    current.copy(replies = current.replies + (localId to failed))
-                }
-                failed
+            val failed = optimistic.copy(
+                status = ReplyStatus.FAILED,
+                message = friendlyError(error),
+            )
+            _state.update { current ->
+                current.copy(replies = current.replies + (localId to failed))
             }
+            failed
         }
     }
 
@@ -2080,9 +2062,14 @@ class AgentStore private constructor(context: Context) {
                 reply.effort.takeIf { it.isNotBlank() },
                 reply.permissionMode.takeIf { it.isNotBlank() },
             )
+            val resolvedStatus = if (receipt.status == ReplyStatus.FAILED) {
+                ReplyStatus.FAILED
+            } else {
+                ReplyStatus.INJECTED
+            }
             val retried = reply.copy(
                 id = receipt.replyId.takeIf { it > 0 } ?: reply.id,
-                status = receipt.status,
+                status = resolvedStatus,
                 message = receipt.message,
                 ts = Instant.now().toString(),
                 isLocal = receipt.replyId <= 0,
@@ -2267,13 +2254,14 @@ class AgentStore private constructor(context: Context) {
                 _state.update { current ->
                     val existing = current.replies[localId]
                     val updated = if (receipt != null && parentText.isNotBlank()) {
+                        val parsedStatus = ReplyStatus.fromWire(receipt.status)
                         AgentReply(
                             id = receipt.replyId.takeIf { it > 0 } ?: localId,
                             eventId = 0L,
                             sessionId = sessionId,
                             text = parentText,
                             ts = existing?.ts ?: Instant.now().toString(),
-                            status = ReplyStatus.fromWire(receipt.status),
+                            status = if (parsedStatus == ReplyStatus.FAILED) ReplyStatus.FAILED else ReplyStatus.INJECTED,
                             message = receipt.message.takeIf { it.isNotBlank() },
                             isLocal = receipt.replyId <= 0,
                             files = files,
@@ -2306,20 +2294,14 @@ class AgentStore private constructor(context: Context) {
             if (localId < 0) {
                 _state.update { current ->
                     val existing = current.replies[localId] ?: return@update current
-                    val clientError = error is AgentApiException &&
-                        error.statusCode in 400..499
-                    if (clientError) {
-                        current.copy(replies = current.replies - localId)
-                    } else {
-                        current.copy(
-                            replies = current.replies + (
-                                localId to existing.copy(
-                                    status = ReplyStatus.FAILED,
-                                    message = friendlyError(error),
-                                )
-                                ),
-                        )
-                    }
+                    current.copy(
+                        replies = current.replies + (
+                            localId to existing.copy(
+                                status = ReplyStatus.FAILED,
+                                message = friendlyError(error),
+                            )
+                            ),
+                    )
                 }
             }
             throw error

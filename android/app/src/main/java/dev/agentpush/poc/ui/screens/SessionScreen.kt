@@ -444,7 +444,6 @@ internal fun SessionDetailContent(
     var selectedEffort by rememberSaveable(sessionId) { mutableStateOf("") }
     var selectedPermissionMode by rememberSaveable(sessionId) { mutableStateOf("") }
     var pendingDockExpanded by rememberSaveable(sessionId) { mutableStateOf(false) }
-    var queueSheetOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
     val composerFocusRequester = remember { FocusRequester() }
     var commands by remember(sessionId) { mutableStateOf<List<SessionCommand>>(emptyList()) }
     var showNewContent by remember { mutableStateOf(false) }
@@ -822,16 +821,6 @@ internal fun SessionDetailContent(
         dispatchPlan.mentionsHaveTasks &&
         !hasUnsupportedDispatch &&
         pendingAttachments.none { it.uploading || it.error != null || it.uploadedPath == null }
-    val queuedReplyCount = remember(session?.replies) {
-        session?.replies.orEmpty().count {
-            it.id > 0 && it.status == ReplyStatus.QUEUED
-        }
-    }
-    val queuedReplies = remember(session?.replies) {
-        session?.replies.orEmpty()
-            .filter { it.id > 0 && it.status == ReplyStatus.QUEUED }
-            .sortedBy { it.ts }
-    }
 
     fun resetComposerAfterSend() {
         composerText = ""
@@ -1129,10 +1118,8 @@ internal fun SessionDetailContent(
                     completeFiles = actions.completeFiles,
                     enabled = canReply,
                     canSend = canSend,
-                    queuedCount = queuedReplyCount,
-                    onCancelQueued = {
-                        queueSheetOpen = true
-                    },
+                    queuedCount = 0,
+                    onCancelQueued = {},
                     onRemove = { id ->
                         pendingAttachments = pendingAttachments.filterNot { it.id == id }
                     },
@@ -1513,32 +1500,6 @@ internal fun SessionDetailContent(
         proxyCapability = proxyCapability,
         onDismissLocalhostPrompt = { localhostPrompt = null },
         onOpenBrowser = onOpenBrowser,
-    )
-    SessionQueuedRepliesSheet(
-        open = queueSheetOpen,
-        replies = queuedReplies,
-        onDismiss = { queueSheetOpen = false },
-        onEdit = { reply ->
-            actions.cancelQueuedReply(reply) { cancelled ->
-                if (cancelled) {
-                    composerText = if (composerText.isBlank()) {
-                        reply.text
-                    } else {
-                        "$composerText\n\n${reply.text}"
-                    }
-                    actions.saveDraft(sessionId, composerText)
-                    queueSheetOpen = false
-                    composerFocusRequester.requestFocus()
-                }
-            }
-        },
-        onCancel = { reply ->
-            actions.cancelQueuedReply(reply) {}
-        },
-        onCancelAll = {
-            session?.let { actions.cancelQueuedReplies(it.sessionId) }
-            queueSheetOpen = false
-        },
     )
     SessionSearchSheet(
         open = searchOpen,
